@@ -11,8 +11,12 @@ import 'package:rentalin/data/repositories/customer_repository.dart';
 import 'package:rentalin/data/repositories/driver_repository.dart';
 import 'package:rentalin/data/repositories/settings_repository.dart';
 import 'package:rentalin/data/repositories/vehicle_repository.dart';
+import 'package:rentalin/core/utils/app_error.dart';
+import 'package:rentalin/core/utils/connectivity_service.dart';
+import 'package:rentalin/core/utils/firebase_extensions.dart';
 
 enum BookingFilter { all, today, thisWeek }
+enum HistoryFilter { all, today, thisWeek, thisMonth }
 
 class BookingViewModel extends ChangeNotifier {
   final BookingRepository _bookingRepo = BookingRepository();
@@ -31,6 +35,7 @@ class BookingViewModel extends ChangeNotifier {
   int bufferMinutes = 0;
 
   BookingFilter currentFilter = BookingFilter.all;
+  HistoryFilter currentHistoryFilter = HistoryFilter.all;
   bool isLoading = false;
   bool isLoadingHistory = false;
   String? errorMessage;
@@ -44,6 +49,9 @@ class BookingViewModel extends ChangeNotifier {
   /// TASK-11: free-text search (customer name / plate / driver) over the
   /// already-loaded active bookings — no extra Firestore reads.
   String searchQuery = '';
+  
+  /// Search query for history bookings.
+  String historySearchQuery = '';
 
   /// Best-effort refresh of the configurable turnaround buffer.
   Future<void> _loadBuffer() async {
@@ -70,7 +78,7 @@ class BookingViewModel extends ChangeNotifier {
     _safeNotify();
     try {
       await _loadBuffer();
-      await _bookingRepo.syncActiveStatuses();
+      await _bookingRepo.syncActiveStatuses().withFirebaseTimeout();
       
       if (_isDisposed) return;
 
@@ -106,6 +114,36 @@ class BookingViewModel extends ChangeNotifier {
     }
   }
 
+  void setHistorySearchQuery(String query) {
+    if (historySearchQuery == query) return;
+    historySearchQuery = query;
+    notifyListeners();
+  }
+
+  void setHistoryFilter(HistoryFilter filter) {
+    if (currentHistoryFilter == filter) return;
+    currentHistoryFilter = filter;
+    loadHistoryBookings();
+  }
+
+  (DateTime?, DateTime?) _getHistoryDateRange() {
+    final now = DateTime.now();
+    switch (currentHistoryFilter) {
+      case HistoryFilter.all:
+        return (null, null);
+      case HistoryFilter.today:
+        return (AppTime.startOfDay(now), AppTime.endOfDay(now));
+      case HistoryFilter.thisWeek:
+        final start = AppTime.startOfDay(now.subtract(Duration(days: now.weekday - 1)));
+        final end = AppTime.endOfDay(start.add(const Duration(days: 6)));
+        return (start, end);
+      case HistoryFilter.thisMonth:
+        final start = DateTime(now.year, now.month, 1);
+        final end = AppTime.endOfDay(DateTime(now.year, now.month + 1, 0));
+        return (start, end);
+    }
+  }
+
   /// TASK-10: (re)load the first page of history. Resets the cursor so this
   /// doubles as pull-to-refresh.
   Future<void> loadHistoryBookings() async {
@@ -114,7 +152,12 @@ class BookingViewModel extends ChangeNotifier {
     historyHasMore = true;
     notifyListeners();
     try {
-      final page = await _bookingRepo.getCompletedBookings(limit: _historyPageSize);
+      final (start, end) = _getHistoryDateRange();
+      final page = await _bookingRepo.getCompletedBookings(
+        limit: _historyPageSize,
+        startDate: start,
+        endDate: end,
+      ).withFirebaseTimeout();
       historyBookings = page.items;
       _historyCursor = page.lastDoc;
       historyHasMore = page.hasMore;
@@ -140,10 +183,13 @@ class BookingViewModel extends ChangeNotifier {
     isLoadingMoreHistory = true;
     notifyListeners();
     try {
+      final (start, end) = _getHistoryDateRange();
       final page = await _bookingRepo.getCompletedBookings(
         startAfter: _historyCursor,
         limit: _historyPageSize,
-      );
+        startDate: start,
+        endDate: end,
+      ).withFirebaseTimeout();
       historyBookings = [...historyBookings, ...page.items];
       _historyCursor = page.lastDoc ?? _historyCursor;
       historyHasMore = page.hasMore;
@@ -157,6 +203,18 @@ class BookingViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// History bookings filtered by search query
+  List<BookingModel> get filteredHistoryBookings {
+    if (historySearchQuery.trim().isEmpty) return historyBookings;
+    final q = historySearchQuery.trim().toLowerCase();
+    return historyBookings.where((b) {
+      final matchCust = b.customerName.toLowerCase().contains(q);
+      final matchVehicle = b.vehicleName.toLowerCase().contains(q);
+      final matchPlate = b.vehiclePlate.toLowerCase().contains(q);
+      return matchCust || matchVehicle || matchPlate;
+    }).toList();
+  }
+
   Future<void> loadFormData() async {
     try {
       // TASK-01: availability is computed from date-overlap, so the candidate
@@ -164,10 +222,10 @@ class BookingViewModel extends ChangeNotifier {
       // driver — not just those whose status flag is currently ready/standby.
       // A vehicle that is out today, or already booked for another date, can
       // still be booked for a non-overlapping range.
-      final allVehicles = await _vehicleRepo.getAll();
+      final allVehicles = await _vehicleRepo.getAll().withFirebaseTimeout();
       readyVehicles =
           allVehicles.where((v) => v.status != VehicleStatus.maintenance).toList();
-      standbyDrivers = await _driverRepo.getAll();
+      standbyDrivers = await _driverRepo.getAll().withFirebaseTimeout();
       await _loadBuffer(); // TASK-03: refresh turnaround buffer
       notifyListeners();
     } catch (_) {}
@@ -324,6 +382,9 @@ class BookingViewModel extends ChangeNotifier {
     notifyListeners();
 
     try {
+      if (!ConnectivityService().isOnline) {
+        throw AppError('Tidak ada koneksi internet. Data tidak dapat disimpan.');
+      }
       // M-2: Validate duration
       if (!endDateTime.isAfter(startDateTime)) {
         errorMessage = 'Waktu selesai harus setelah waktu mulai.';
@@ -340,7 +401,7 @@ class BookingViewModel extends ChangeNotifier {
         start: startDateTime,
         end: endDateTime,
         bufferMinutes: bufferMinutes,
-      );
+      ).withFirebaseTimeout();
       if (conflict) {
         errorMessage = bufferMinutes > 0
             ? 'Jadwal bentrok atau terlalu dekat (jeda min. $bufferMinutes menit) dengan booking lain.'
@@ -380,8 +441,8 @@ class BookingViewModel extends ChangeNotifier {
         timestamp: now,
       );
 
-      await _bookingRepo.addWithLog(booking, log);
-      await _customerRepo.upsertCustomer(customerName, customerPhone);
+      await _bookingRepo.addWithLog(booking, log).withFirebaseTimeout();
+      await _customerRepo.upsertCustomer(customerName, customerPhone).withFirebaseTimeout();
       isLoading = false;
       notifyListeners();
       return true;
@@ -432,6 +493,9 @@ class BookingViewModel extends ChangeNotifier {
     errorMessage = null;
     _safeNotify();
     try {
+      if (!ConnectivityService().isOnline) {
+        throw AppError('Tidak ada koneksi internet. Data tidak dapat disimpan.');
+      }
       await _loadBuffer();
       final conflict = await _bookingRepo.checkConflict(
         vehicleId: vehicle.vehicleId,
@@ -440,7 +504,7 @@ class BookingViewModel extends ChangeNotifier {
         end: endDateTime,
         excludeBookingId: existingBooking.bookingId,
         bufferMinutes: bufferMinutes,
-      );
+      ).withFirebaseTimeout();
       if (conflict) {
         errorMessage = await _settingsRepo.getRentalPolicy().then((p) => p.bufferMinutes > 0)
             ? 'Jadwal bentrok atau terlalu dekat (jeda min. $bufferMinutes menit) dengan booking lain.'
@@ -480,7 +544,7 @@ class BookingViewModel extends ChangeNotifier {
         timestamp: now,
       );
 
-      await _bookingRepo.updateBooking(updated: updated, log: log);
+      await _bookingRepo.updateBooking(updated: updated, log: log).withFirebaseTimeout();
       // TASK-09: the active-bookings stream reflects the update automatically;
       // no manual reload needed (which would re-subscribe the stream).
       isLoading = false;
@@ -505,6 +569,9 @@ class BookingViewModel extends ChangeNotifier {
     errorMessage = null;
     notifyListeners();
     try {
+      if (!ConnectivityService().isOnline) {
+        throw AppError('Tidak ada koneksi internet. Data tidak dapat disimpan.');
+      }
       final log = BookingLogModel(
         logId: '',
         action: 'Booking dibatalkan',
@@ -512,12 +579,16 @@ class BookingViewModel extends ChangeNotifier {
         performedByName: displayName,
         timestamp: DateTime.now(),
       );
-      await _bookingRepo.cancelBooking(bookingId: bookingId, log: log);
+      await _bookingRepo.cancelBooking(bookingId: bookingId, log: log).withFirebaseTimeout();
       isLoading = false;
       notifyListeners();
       return true;
-    } catch (_) {
-      errorMessage = 'Gagal membatalkan booking.';
+    } catch (e) {
+      if (e is AppError) {
+        errorMessage = e.message;
+      } else {
+        errorMessage = 'Gagal membatalkan booking.';
+      }
       isLoading = false;
       notifyListeners();
       return false;
@@ -529,6 +600,9 @@ class BookingViewModel extends ChangeNotifier {
     errorMessage = null;
     notifyListeners();
     try {
+      if (!ConnectivityService().isOnline) {
+        throw AppError('Tidak ada koneksi internet. Data tidak dapat disimpan.');
+      }
       final log = BookingLogModel(
         logId: '',
         action: 'Booking diselesaikan',
@@ -539,12 +613,16 @@ class BookingViewModel extends ChangeNotifier {
       await _bookingRepo.completeBooking(
         bookingId: bookingId,
         log: log,
-      );
+      ).withFirebaseTimeout();
       isLoading = false;
       notifyListeners();
       return true;
-    } catch (_) {
-      errorMessage = 'Gagal menyelesaikan booking.';
+    } catch (e) {
+      if (e is AppError) {
+        errorMessage = e.message;
+      } else {
+        errorMessage = 'Gagal menyelesaikan booking.';
+      }
       isLoading = false;
       notifyListeners();
       return false;
@@ -562,6 +640,9 @@ class BookingViewModel extends ChangeNotifier {
     errorMessage = null;
     notifyListeners();
     try {
+      if (!ConnectivityService().isOnline) {
+        throw AppError('Tidak ada koneksi internet. Data tidak dapat disimpan.');
+      }
       // M-1: conflict check for extend window before committing
       final original = activeBookings.firstWhere(
         (b) => b.bookingId == bookingId,
@@ -582,7 +663,7 @@ class BookingViewModel extends ChangeNotifier {
         end: newEnd,
         excludeBookingId: bookingId,
         bufferMinutes: bufferMinutes,
-      );
+      ).withFirebaseTimeout();
       if (conflict) {
         errorMessage = 'Perpanjangan bentrok dengan booking lain.';
         isLoading = false;
@@ -602,7 +683,7 @@ class BookingViewModel extends ChangeNotifier {
         newEnd: newEnd,
         extraPrice: extraPrice,
         log: log,
-      );
+      ).withFirebaseTimeout();
       isLoading = false;
       notifyListeners();
       return true;
@@ -625,6 +706,9 @@ class BookingViewModel extends ChangeNotifier {
     errorMessage = null;
     notifyListeners();
     try {
+      if (!ConnectivityService().isOnline) {
+        throw AppError('Tidak ada koneksi internet. Data tidak dapat disimpan.');
+      }
       final log = BookingLogModel(
         logId: '',
         action: 'Status bayar diubah ke ${newStatus.label}',
@@ -636,12 +720,16 @@ class BookingViewModel extends ChangeNotifier {
         bookingId: bookingId,
         newStatus: newStatus,
         log: log,
-      );
+      ).withFirebaseTimeout();
       isLoading = false;
       notifyListeners();
       return true;
-    } catch (_) {
-      errorMessage = 'Gagal mengubah status pembayaran.';
+    } catch (e) {
+      if (e is AppError) {
+        errorMessage = e.message;
+      } else {
+        errorMessage = 'Gagal mengubah status pembayaran.';
+      }
       isLoading = false;
       notifyListeners();
       return false;

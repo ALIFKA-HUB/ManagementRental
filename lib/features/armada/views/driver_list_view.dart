@@ -4,8 +4,10 @@ import 'package:rentalin/core/theme/app_colors.dart';
 import 'package:rentalin/core/widgets/app_empty_state.dart';
 import 'package:rentalin/data/models/driver_model.dart';
 import 'package:rentalin/features/armada/viewmodels/driver_viewmodel.dart';
+import 'package:rentalin/features/auth/viewmodels/auth_viewmodel.dart';
 import 'package:rentalin/core/widgets/app_skeleton.dart';
 import 'driver_form_page.dart';
+import 'package:rentalin/core/navigation/app_page_route.dart';
 
 class DriverListView extends StatelessWidget {
   const DriverListView({super.key});
@@ -13,6 +15,8 @@ class DriverListView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final vm = context.watch<DriverViewModel>();
+    final authVM = context.watch<AuthViewModel>();
+    final isAdmin = authVM.currentUser?.isAdmin ?? false;
 
     if (vm.isLoading && vm.drivers.isEmpty) {
       return const AppListSkeleton();
@@ -33,7 +37,7 @@ class DriverListView extends StatelessWidget {
         separatorBuilder: (_, _) => const SizedBox(height: 8),
         itemBuilder: (context, i) {
           final d = vm.drivers[i];
-          return _DriverCard(driver: d);
+          return _DriverCard(driver: d, isAdmin: isAdmin);
         },
       ),
     );
@@ -42,7 +46,8 @@ class DriverListView extends StatelessWidget {
 
 class _DriverCard extends StatelessWidget {
   final DriverModel driver;
-  const _DriverCard({required this.driver});
+  final bool isAdmin;
+  const _DriverCard({required this.driver, required this.isAdmin});
 
   @override
   Widget build(BuildContext context) {
@@ -97,7 +102,7 @@ class _DriverCard extends StatelessWidget {
           borderRadius: BorderRadius.circular(16),
           onTap: () => Navigator.push(
             context,
-            MaterialPageRoute(
+            AppPageRoute(
               builder: (_) => ChangeNotifierProvider.value(
                 value: vm,
                 child: DriverFormPage(driver: driver),
@@ -132,20 +137,77 @@ class _DriverCard extends StatelessWidget {
                     ],
                   ),
                 ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: (isOnTrip ? AppColors.warning : AppColors.success).withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    driver.status.label,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: isOnTrip ? AppColors.warning : AppColors.success,
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: (isOnTrip ? AppColors.warning : AppColors.success).withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        driver.status.label,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: isOnTrip ? AppColors.warning : AppColors.success,
+                        ),
+                      ),
                     ),
-                  ),
+                    if (isAdmin)
+                      PopupMenuButton<String>(
+                        icon: const Icon(Icons.more_vert),
+                        onSelected: (val) async {
+                          if (val == 'edit') {
+                            Navigator.push(
+                              context,
+                              AppPageRoute(
+                                builder: (_) => ChangeNotifierProvider.value(
+                                  value: vm,
+                                  child: DriverFormPage(driver: driver),
+                                ),
+                              ),
+                            ).then((_) => vm.loadDrivers());
+                          } else if (val == 'delete') {
+                            final confirm = await showDialog<bool>(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                title: const Text('Hapus Supir'),
+                                content: Text('Yakin ingin menghapus ${driver.name}?${isOnTrip ? '\n\nPERINGATAN: Supir ini masih memiliki booking aktif.' : ''}'),
+                                actions: [
+                                  TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+                                  ElevatedButton(
+                                    style: ElevatedButton.styleFrom(backgroundColor: AppColors.error, foregroundColor: Colors.white),
+                                    onPressed: () => Navigator.pop(ctx, true),
+                                    child: const Text('Hapus'),
+                                  ),
+                                ],
+                              ),
+                            );
+                            if (confirm == true) {
+                              final ok = await vm.deleteDriver(driver.driverId);
+                              if (!ok && context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text(vm.errorMessage ?? 'Gagal menghapus supir.'), backgroundColor: AppColors.error),
+                                );
+                              }
+                            }
+                          }
+                        },
+                        itemBuilder: (context) => [
+                          const PopupMenuItem(
+                            value: 'edit',
+                            child: Text('Edit'),
+                          ),
+                          PopupMenuItem(
+                            value: 'delete',
+                            enabled: !isOnTrip,
+                            child: const Text('Hapus'),
+                          ),
+                        ],
+                      ),
+                  ],
                 ),
               ],
             ),

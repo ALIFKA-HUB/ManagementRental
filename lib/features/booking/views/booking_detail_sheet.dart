@@ -3,11 +3,13 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:rentalin/core/theme/app_colors.dart';
 import 'package:rentalin/core/widgets/app_chip.dart';
+import 'package:rentalin/core/widgets/processing_overlay.dart';
 import 'package:rentalin/data/models/booking_model.dart';
 import 'package:rentalin/features/auth/viewmodels/auth_viewmodel.dart';
 import 'package:rentalin/features/booking/viewmodels/booking_viewmodel.dart';
 import 'booking_form_page.dart';
 import 'customer_history_page.dart';
+import 'package:rentalin/core/navigation/app_page_route.dart';
 
 class BookingDetailSheet extends StatelessWidget {
   final BookingModel booking;
@@ -166,7 +168,7 @@ class BookingDetailSheet extends StatelessWidget {
   void _openCustomerHistory(BuildContext context) {
     Navigator.push(
       context,
-      MaterialPageRoute(
+      AppPageRoute(
         builder: (_) => CustomerHistoryPage(
           customerName: booking.customerName,
           customerPhone: booking.customerPhone,
@@ -181,7 +183,7 @@ class BookingDetailSheet extends StatelessWidget {
     Navigator.pop(context); // close the detail sheet first
     Navigator.push(
       context,
-      MaterialPageRoute(
+      AppPageRoute(
         builder: (_) => ChangeNotifierProvider.value(
           value: vm,
           child: BookingFormPage(existing: booking),
@@ -288,6 +290,7 @@ class BookingDetailSheet extends StatelessWidget {
                 Navigator.pop(ctx);
                 // M-4: strip non-digits to fix Indonesian "10.000" -> 10000 parsing
                 final extra = double.tryParse(extraCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0;
+                ProcessingOverlay.show(context, message: 'Memproses perpanjangan...');
                 final ok = await vm.extendBooking(
                   bookingId: booking.bookingId,
                   newEnd: newEnd!,
@@ -295,6 +298,7 @@ class BookingDetailSheet extends StatelessWidget {
                   uid: auth.currentUser!.userId,
                   displayName: auth.currentUser!.displayName,
                 );
+                ProcessingOverlay.hide();
                 if (!ok && context.mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(content: Text(vm.errorMessage ?? 'Gagal'), backgroundColor: AppColors.error),
